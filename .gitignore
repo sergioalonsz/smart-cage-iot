@@ -1,0 +1,15 @@
+# Maven target
+**/target/
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+
+# Logs
+log*.log
+logs/
+*.log.gz
+
+# Java class files
+*.class

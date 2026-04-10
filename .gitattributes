@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.java text diff=java
+*.xml text
+*.jsp text
+*.html text
+*.css text
+*.js text
+*.md text
+*.ino text

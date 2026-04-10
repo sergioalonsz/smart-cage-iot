@@ -1,0 +1,399 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+// Configuración de Wi-Fi
+const char* ssid = "A54 de Domi";         // Reemplaza con el SSID de tu red Wi-Fi
+const char* password = "publicidad1"; // Reemplaza con la contraseña de tu red Wi-Fi
+
+// Configuración del broker MQTT
+const char* mqttServer = "192.168.9.92";  // Reemplaza con la IP o URL de tu broker
+const int mqttPort = 1883;             // Reemplaza con el puerto del broker (por defecto es 1883)
+const char* mqttUser = "ubicua";      // Opcional, si el broker necesita autenticación
+const char* mqttPassword = "ubicua"; // Opcional, si el broker necesita autenticación
+const char* cageId = "jaula1"; // Cambia "jaula1" por el identificador de la jaula
+
+
+// Creación del cliente Wi-Fi y cliente MQTT
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+// Pines y variables del proyecto
+// Variable global para el contador
+unsigned int irPresenceCounter = 0;
+const int waterLevelPin = 34;
+const int pressureSensor1Pin = 32;
+const int pressureSensor2Pin = 33;
+const int triggerPin1 = 5;
+const int echoPin1 = 18;
+const int triggerPin2 = 19;
+const int echoPin2 = 4;
+const int irSensorPin = 15;
+const int ledPin = 2;
+const int in1Pin = 23;
+const int in2Pin = 22;
+const int enablePin = 21;
+
+long lastDistance1 = 0;      // Última distancia medida del sensor 1
+unsigned long lastMovementTime = 0; // Último tiempo en el que se detectó movimiento
+const unsigned long movementTimeout = 20000;  // Tiempo límite para no detectar movimiento (20 segundos)
+long duration1, duration2;
+int distance1, distance2;
+int vueltas = 0; // Contador de vueltas para la jaula
+int pressureValue1, pressureValue2, waterLevelValue;
+String pressureLevel1, pressureLevel2, waterLevel;
+bool ledState = false;
+bool lastIrState = false;    // Estado previo del sensor IR
+unsigned long lastDetectionTime = 0;  // Tiempo de la última detección
+
+// Variable para controlar la comprobación periódica del nivel de agua
+unsigned long lastWaterCheckTime = 0; // Último tiempo en el que se verificó el nivel de agua
+const unsigned long waterCheckInterval = 3000; // 20 segundos en milisegundos
+
+// Tiempo límite sin detección para considerar cese de ejercicio (5 segundos)
+const unsigned long detectionTimeout = 5000;
+
+unsigned long lastPressTime1 = 0;   // Tiempo del último cambio del sensor 1
+unsigned long lastPressTime2 = 0;   // Tiempo del último cambio del sensor 2
+const unsigned long inactivityTimeout = 20000;  // Tiempo límite sin detectar actividad (20 segundos)
+
+// Variables para controlar el estado de los sensores de presión
+unsigned long lastBebeTime = 0;
+unsigned long lastComeTime = 0;
+const unsigned long pressureTimeout = 20000;  // 20 segundos de espera
+
+// Función de conexión Wi-Fi
+void setup_wifi() {
+  delay(10);
+  Serial.print("Conectando a WiFi...");
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(1000);
+    Serial.print(".");
+  }
+  Serial.println(" Conectado a la red WiFi");
+}
+
+// Función de callback para recibir mensajes MQTT
+void callback(char* topic, byte* payload, unsigned int length) {
+  String message;
+  for (int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+
+  Serial.print("Mensaje recibido en topic: ");
+  Serial.print(topic);
+  Serial.print(". Mensaje: ");
+  Serial.println(message);
+
+  // Manejo dinámico de topics
+  String luzTopic = String(cageId) + "/luz";
+  String motorTopic = String(cageId) + "/motor";
+
+  if (String(topic) == luzTopic) {
+    if (message == "1") {
+      digitalWrite(ledPin, HIGH); // Enciende el LED
+      Serial.println("LED encendido.");
+    } else if (message == "0") {
+      digitalWrite(ledPin, LOW); // Apaga el LED
+      Serial.println("LED apagado.");
+    }
+  } else if (String(topic) == motorTopic) {
+    if (message == "1") {
+      Serial.println("Activando motor por 3 segundos...");
+      digitalWrite(enablePin, HIGH);
+      digitalWrite(in1Pin, LOW);
+      digitalWrite(in2Pin, HIGH);
+      delay(3000);
+      digitalWrite(enablePin, LOW);
+      Serial.println("Motor desactivado.");
+    }
+  }
+}
+
+
+
+// Función de reconexión MQTT
+void reconnect() {
+  while (!client.connected()) {
+    Serial.print("Intentando conexión MQTT...");
+    if (client.connect("ESP32Client", mqttUser, mqttPassword)) {
+      Serial.println("Conectado al broker MQTT");
+
+      // Suscripciones escalables
+      String luzTopic = String(cageId) + "/luz";
+      String motorTopic = String(cageId) + "/motor";
+
+      client.subscribe(luzTopic.c_str());
+      client.subscribe(motorTopic.c_str());
+
+      Serial.println("Suscrito a: " + luzTopic);
+      Serial.println("Suscrito a: " + motorTopic);
+    } else {
+      Serial.print("Error de conexión, rc=");
+      Serial.print(client.state());
+      Serial.println(" Intentando de nuevo en 5 segundos");
+      delay(5000);
+    }
+  }
+}
+
+
+// Configura el envío de datos de sensores a MQTT
+void publishSensorData() {
+  String waterLevelTopic = String(cageId) + "/sensor/nivelAgua";
+  String pressure1Topic = String(cageId) + "/sensor/presion1";
+  String pressure2Topic = String(cageId) + "/sensor/presion2";
+  String distancia1Topic = String(cageId) + "/sensor/distancia1";
+  String distancia2Topic = String(cageId) + "/sensor/distancia2";
+  String irTopic = String(cageId) + "/sensor/ir";
+
+  client.publish(waterLevelTopic.c_str(), waterLevel.c_str());
+  client.publish(pressure1Topic.c_str(), pressureLevel1.c_str());
+  client.publish(pressure2Topic.c_str(), pressureLevel2.c_str());
+  client.publish(distancia1Topic.c_str(), String(distance1).c_str());
+  client.publish(distancia2Topic.c_str(), String(distance2).c_str());
+  client.publish(irTopic.c_str(), (digitalRead(irSensorPin) == LOW ? "Detectado" : "No detectado"));
+}
+
+
+// Función para leer el sensor de ultrasonidos
+long readDistance() {
+  digitalWrite(triggerPin1, LOW);
+  delayMicroseconds(2);
+  digitalWrite(triggerPin1, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(triggerPin1, LOW);
+  duration1 = pulseIn(echoPin1, HIGH);
+  distance1 = duration1 * 0.034 / 2;
+  return distance1;
+}
+
+void publishWaterLevel(){
+
+}
+
+void publishUltrasonicDistance() {
+  // Construir el topic dinámico
+  String ultrasonicTopic = String(cageId) + "/Alimentacion/Nivel";
+
+  // Medir la distancia usando el sensor ultrasónico
+  digitalWrite(triggerPin1, LOW);
+  delayMicroseconds(2);
+  digitalWrite(triggerPin1, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(triggerPin1, LOW);
+  long duration = pulseIn(echoPin1, HIGH);
+  int distance = duration * 0.034 / 2; // Convertir duración a distancia en cm
+
+  // Convertir la distancia a String para publicarla
+  String distanceStr = String(distance2);
+
+  // Publicar la distancia al topic MQTT
+  client.publish(ultrasonicTopic.c_str(), distanceStr.c_str());
+
+  // Mostrar en el monitor serial para depuración
+  Serial.print("Distancia medida: ");
+  Serial.print(distance);
+  Serial.println(" cm");
+}
+
+
+
+// Función para enviar datos de movimiento al topic "movimiento"
+void publishMovementData() {
+  String movimientoTopic = String(cageId) + "/Movimiento";
+  long currentDistance = readDistance();
+  
+  // Si ha habido un cambio superior a 3 cm
+  if (abs(currentDistance - lastDistance1) > 3) {
+    client.publish(movimientoTopic.c_str(), "Movimiento detectado.");
+    Serial.println("Movimiento detectado");
+    lastMovementTime = millis(); // Actualizar el tiempo de la última detección
+  }
+
+  // Si pasan 20 segundos sin detectar movimiento, enviar el mensaje correspondiente
+  if (millis() - lastMovementTime >= movementTimeout) {
+    client.publish(movimientoTopic.c_str(), "No se detecta movimiento.");
+    Serial.println("No se detecta movimiento.");
+    lastMovementTime = millis(); // Reiniciar el temporizador
+  }
+
+  // Actualizar la última distancia medida
+  lastDistance1 = currentDistance;
+}
+
+
+void publishIrSensorData() {
+  // Detectar estado del sensor IR
+  bool irState = digitalRead(irSensorPin) == LOW; // Detecta presencia si está en LOW
+  String ejercicioTopic = String(cageId) + "/Ejercicio";
+  String contadorTopic = String(cageId) + "/Ejercicio/Contador";
+
+  if (irState) {
+    // Incrementar el contador y publicar mensaje inmediatamente
+    irPresenceCounter++; // Incrementar el contador
+    client.publish(ejercicioTopic.c_str(), "El hamster está haciendo ejercicio."); // Publicar mensaje de ejercicio
+    client.publish(contadorTopic.c_str(), String(irPresenceCounter).c_str());      // Publicar el contador
+    Serial.println("Mensaje enviado: El hamster está haciendo ejercicio.");
+    Serial.print("Contador de detección de presencia: ");
+    Serial.println(irPresenceCounter); // Mostrar en el monitor serial
+  } else if (!irState && lastIrState) {
+    // Si deja de detectarse presencia, enviar mensaje de cese de ejercicio
+    client.publish(ejercicioTopic.c_str(), "El hamster ha dejado de hacer ejercicio.");
+    Serial.println("Mensaje enviado: El hamster ha dejado de hacer ejercicio.");
+  }
+
+  // Actualizar el estado previo del sensor IR
+  lastIrState = irState;
+}
+
+
+
+// Función para leer el nivel de agua
+void checkWaterLevel() {
+  waterLevelValue = analogRead(waterLevelPin);
+  String nivelAgua = String(cageId) + "/Agua/Nivel";
+
+  // Determinar el nivel de agua
+  if (waterLevelValue > 3072) {
+    waterLevel = "Nivel Alto";
+    client.publish(nivelAgua.c_str(),"Nivel Alto");
+  } else if (waterLevelValue > 2048) {
+    waterLevel = "Nivel medio";
+    client.publish(nivelAgua.c_str(),"Nivel medio");
+  } else if (waterLevelValue > 1024) {
+    waterLevel = "Nivel Bajo";
+    client.publish(nivelAgua.c_str(),"Nivel Bajo");
+  } else {
+    waterLevel = "Vacio";
+    client.publish(nivelAgua.c_str(),"Vacio");
+  }
+}
+
+
+// Función para leer el valor de los sensores de presión y enviar los mensajes correspondientes
+void checkPressureSensors() {
+  pressureValue1 = analogRead(pressureSensor1Pin);  // Leer sensor de presión 1 (bebe)
+  pressureValue2 = analogRead(pressureSensor2Pin);  // Leer sensor de presión 2 (come)
+  String bebeTopic = String(cageId) + "/Agua/Bebe";
+  String comeTopic = String(cageId) + "/Alimentacion/Come";
+
+  unsigned long currentMillis = millis();  // Obtener el tiempo actual
+
+  // Determinar el nivel de presión para el sensor 1 (bebe)
+  if (pressureValue1 > 3072) {
+    // Si detecta presión alta y han pasado más de 20 segundos desde la última detección
+    if (currentMillis - lastPressTime1 > pressureTimeout) {
+      client.publish(bebeTopic.c_str(), "El hamster esta bebiendo.");
+      Serial.println("El hamster esta bebiendo");
+      lastPressTime1 = currentMillis; // Actualiza el tiempo de la última detección
+      lastBebeTime = currentMillis;  // Reinicia el temporizador de inactividad
+    }
+  } else {
+    // Si no detecta actividad y ha pasado más de 20 segundos desde la última vez que se publicó "El hamster esta bebiendo"
+    if (currentMillis - lastPressTime1 > pressureTimeout && currentMillis - lastBebeTime >= 20000) {
+      client.publish(bebeTopic.c_str(), "No se detecta actividad.");
+      Serial.println("El hamster NO esta bebiendo");
+      lastBebeTime = currentMillis;  // Reinicia el temporizador de "No se detecta actividad"
+    }
+  }
+
+  // Determinar el nivel de presión para el sensor 2 (come)
+  if (pressureValue2 > 3072) {
+    // Si detecta presión alta y han pasado más de 20 segundos desde la última detección
+    if (currentMillis - lastPressTime2 > pressureTimeout) {
+      client.publish(comeTopic.c_str(), "El hamster esta comiendo.");
+      Serial.println("El hamster esta comiendo");
+      lastPressTime2 = currentMillis; // Actualiza el tiempo de la última detección
+      lastComeTime = currentMillis;  // Reinicia el temporizador de inactividad
+    }
+  } else {
+    // Si no detecta actividad y ha pasado más de 20 segundos desde la última vez que se publicó "El hamster esta comiendo"
+    if (currentMillis - lastPressTime2 > pressureTimeout && currentMillis - lastComeTime >= 20000) {
+      client.publish(comeTopic.c_str(), "No se detecta actividad.");
+      Serial.println("El hamster NO esta comiendo");
+      lastComeTime = currentMillis;  // Reinicia el temporizador de "No se detecta actividad"
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // Configuración de pines
+  pinMode(triggerPin1, OUTPUT);
+  pinMode(echoPin1, INPUT);
+  pinMode(triggerPin2, OUTPUT);
+  pinMode(echoPin2, INPUT);
+  pinMode(pressureSensor1Pin, INPUT);
+  pinMode(pressureSensor2Pin, INPUT);
+  pinMode(waterLevelPin, INPUT);
+  pinMode(irSensorPin, INPUT);
+  pinMode(ledPin, OUTPUT);
+  pinMode(in1Pin, OUTPUT);
+  pinMode(in2Pin, OUTPUT);
+  pinMode(enablePin, OUTPUT);
+
+  // Inicializar el motor apagado
+  digitalWrite(enablePin, LOW);
+  digitalWrite(ledPin, LOW);
+
+  // Conectar a Wi-Fi y al broker MQTT
+  setup_wifi();
+  client.setServer(mqttServer, mqttPort);
+  client.setCallback(callback);
+}
+
+void loop() {
+  // Reconectar a MQTT si se desconecta
+  if (!client.connected()) {
+    reconnect();
+  }
+  client.loop();
+
+  // Leer valores de sensores (similar a tu código original)
+  pressureValue1 = analogRead(pressureSensor1Pin);
+  pressureLevel1 = (pressureValue1 > 3072) ? "Alto" : (pressureValue1 > 2048) ? "Medio" : (pressureValue1 > 1024) ? "Bajo" : "Vacio";
+
+  pressureValue2 = analogRead(pressureSensor2Pin);
+  pressureLevel2 = (pressureValue2 > 3072) ? "Alto" : (pressureValue2 > 2048) ? "Medio" : (pressureValue2 > 1024) ? "Bajo" : "Vacio";
+
+  waterLevelValue = analogRead(waterLevelPin);
+  waterLevel = (waterLevelValue > 3072) ? "Alto" : (waterLevelValue > 2048) ? "Medio" : (waterLevelValue > 1024) ? "Bajo" : "Vacio";
+
+  // Medición de distancias
+  digitalWrite(triggerPin1, LOW);
+  delayMicroseconds(2);
+  digitalWrite(triggerPin1, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(triggerPin1, LOW);
+  duration1 = pulseIn(echoPin1, HIGH);
+  distance1 = duration1 * 0.034 / 2;
+
+  digitalWrite(triggerPin2, LOW);
+  delayMicroseconds(2);
+  digitalWrite(triggerPin2, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(triggerPin2, LOW);
+  duration2 = pulseIn(echoPin2, HIGH);
+  distance2 = duration2 * 0.034 / 2;
+
+
+  // Leer valores de sensores de presión y enviar datos a los topics "bebe" y "come"
+  checkPressureSensors();
+
+  // Enviar datos al broker MQTT
+  publishSensorData();
+  // Llama a la función para verificar y enviar el estado del sensor IR
+  publishIrSensorData();
+  // Llama a la función para verificar el movimiento
+  publishMovementData();
+
+  publishUltrasonicDistance();
+   // Verificar el nivel de agua cada 20 segundos
+  if (millis() - lastWaterCheckTime >= waterCheckInterval) {
+    checkWaterLevel();
+    lastWaterCheckTime = millis(); // Actualizar el tiempo
+  }
+
+}
